@@ -7,6 +7,7 @@ export interface Env {
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_CHAT_ID?: string;
   TRIGGER_TOKEN?: string;
+  TELEGRAM_WEBHOOK_SECRET?: string;
 }
 
 export interface EitherRight<T> {
@@ -98,4 +99,10 @@ export interface ReviewState {
 export interface StateRecord {
   state: ReviewState | null;
   lastRun: string | null;
+}
+
+/** A pending portal sign-in, waiting for the emailed 6-digit code. */
+export interface SignInChallenge {
+  challengeToken: string;
+  requestedAt: string;
 }

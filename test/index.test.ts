@@ -1,18 +1,22 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { runPoll, runScheduled, type RunDependencies } from "../src/index";
-import { PortalError } from "../src/portal";
-import type { Env, ReviewState, StateRecord } from "../src/types";
+import { AuthError, PortalError } from "../src/portal";
+import type { Env, ReviewState, SignInChallenge, StateRecord } from "../src/types";
 import { review, state, summary } from "./fixtures";
 
 function harness(initial: StateRecord, credentials = true) {
   let record = structuredClone(initial);
   let authBroken = false;
+  let challenge: SignInChallenge | null = null;
+  let cachedJwt: string | null = "cached-jwt";
   const notifications: Array<{ title: string; body: string }> = [];
   const poll = vi.fn<RunDependencies["pollPortal"]>().mockResolvedValue({
     summary: summary(),
     reviews: [review()],
   });
-  const mint = vi.fn<RunDependencies["mintJwt"]>().mockResolvedValue("fresh-jwt");
+  const mint = vi
+    .fn<RunDependencies["startSignIn"]>()
+    .mockResolvedValue({ kind: "jwt", jwt: "fresh-jwt" });
   const saveJwtMock = vi.fn<RunDependencies["saveJwt"]>().mockResolvedValue(undefined);
 
   const deps: Partial<RunDependencies> = {
@@ -24,9 +28,16 @@ function harness(initial: StateRecord, credentials = true) {
     saveAuthBroken: vi.fn(async (_kv, broken) => {
       authBroken = broken;
     }),
-    loadJwt: vi.fn(async () => "cached-jwt"),
+    loadJwt: vi.fn(async () => cachedJwt),
     saveJwt: saveJwtMock,
-    mintJwt: mint,
+    clearJwt: vi.fn(async () => {
+      cachedJwt = null;
+    }),
+    loadChallenge: vi.fn(async () => challenge),
+    saveChallenge: vi.fn(async (_kv, next) => {
+      challenge = next;
+    }),
+    startSignIn: mint,
     pollPortal: poll,
     notify: vi.fn(async (_token, _chatId, title, body) => {
       notifications.push({ title, body });
@@ -51,7 +62,19 @@ function harness(initial: StateRecord, credentials = true) {
     notifications,
     getRecord: () => record,
     getAuthBroken: () => authBroken,
+    getChallenge: () => challenge,
+    setChallenge: (next: SignInChallenge | null) => {
+      challenge = next;
+    },
+    setCachedJwt: (next: string | null) => {
+      cachedJwt = next;
+    },
   };
+}
+
+function jwtWithExp(exp: number): string {
+  const encode = (value: unknown) => btoa(JSON.stringify(value)).replace(/=+$/, "");
+  return `${encode({ alg: "HS256" })}.${encode({ sub: "u1", exp })}.sig`;
 }
 
 describe("poll orchestration", () => {
@@ -65,10 +88,10 @@ describe("poll orchestration", () => {
     expect(h.getRecord().state?.seen.r1).toBeDefined();
   });
 
-  it("re-mints and retries once after a failed poll", async () => {
+  it("signs in again and retries once when the portal rejects the token", async () => {
     const h = harness({ state: state(), lastRun: "earlier" });
     h.poll
-      .mockRejectedValueOnce(new PortalError("expired"))
+      .mockRejectedValueOnce(new AuthError("UNAUTHORIZED"))
       .mockResolvedValueOnce({ summary: summary(), reviews: [review()] });
     await expect(runPoll(h.env, h.deps)).resolves.toMatchObject({ ok: true });
     expect(h.poll).toHaveBeenCalledTimes(2);
@@ -79,19 +102,67 @@ describe("poll orchestration", () => {
 
   it("stops after exactly one retry", async () => {
     const h = harness({ state: state(), lastRun: "earlier" });
-    h.poll.mockRejectedValue(new PortalError("still unavailable"));
+    h.poll.mockRejectedValue(new AuthError("still unauthorized"));
     const outcome = await runPoll(h.env, h.deps);
     expect(outcome.ok).toBe(false);
     expect(h.poll).toHaveBeenCalledTimes(2);
     expect(h.mint).toHaveBeenCalledTimes(1);
   });
 
-  it("does not retry when credentials are absent", async () => {
-    const h = harness({ state: state(), lastRun: "earlier" }, false);
-    h.poll.mockRejectedValue(new PortalError("expired"));
+  it("does not sign in when the portal fails for a non-auth reason", async () => {
+    const h = harness({ state: state(), lastRun: "earlier" });
+    h.poll.mockRejectedValue(new PortalError("rate limited"));
     const outcome = await runPoll(h.env, h.deps);
     expect(outcome.ok).toBe(false);
     expect(h.poll).toHaveBeenCalledTimes(1);
+    expect(h.mint).not.toHaveBeenCalled();
+  });
+
+  it("does not retry when credentials are absent", async () => {
+    const h = harness({ state: state(), lastRun: "earlier" }, false);
+    h.poll.mockRejectedValue(new AuthError("expired"));
+    const outcome = await runPoll(h.env, h.deps);
+    expect(outcome.ok).toBe(false);
+    expect(h.poll).toHaveBeenCalledTimes(1);
+    expect(h.mint).not.toHaveBeenCalled();
+  });
+
+  it("skips an expired cached token without calling the portal with it", async () => {
+    const h = harness({ state: state(), lastRun: "earlier" });
+    h.setCachedJwt(jwtWithExp(Date.parse("2026-08-01T00:00:00Z") / 1000));
+    await expect(runPoll(h.env, h.deps)).resolves.toMatchObject({ ok: true });
+    expect(h.mint).toHaveBeenCalledTimes(1);
+    expect(h.poll).toHaveBeenCalledTimes(1);
+    expect(h.poll.mock.calls[0][1]).toBe("fresh-jwt");
+  });
+
+  it("asks for the emailed code once, then waits without signing in again", async () => {
+    const h = harness({ state: state(), lastRun: "earlier" });
+    h.setCachedJwt(null);
+    h.mint.mockResolvedValue({ kind: "code", challengeToken: "challenge-1" });
+
+    await expect(runPoll(h.env, h.deps)).resolves.toEqual({ ok: false, awaitingCode: true });
+    await expect(runPoll(h.env, h.deps)).resolves.toEqual({ ok: false, awaitingCode: true });
+    await expect(runPoll(h.env, h.deps)).resolves.toEqual({ ok: false, awaitingCode: true });
+
+    expect(h.mint).toHaveBeenCalledTimes(1);
+    expect(h.poll).not.toHaveBeenCalled();
+    expect(h.getChallenge()).toEqual({
+      challengeToken: "challenge-1",
+      requestedAt: "2026-08-24T12:00:00.000Z",
+    });
+    expect(h.getAuthBroken()).toBe(true);
+    expect(h.notifications.map((item) => item.title)).toEqual([
+      "Seeker Review Watch: sign-in code needed",
+    ]);
+    expect(h.notifications[0].body).toContain("publisher@example.com");
+  });
+
+  it("does not sign in while a code is pending even if the token is rejected", async () => {
+    const h = harness({ state: state(), lastRun: "earlier" });
+    h.setChallenge({ challengeToken: "c", requestedAt: "earlier" });
+    h.poll.mockRejectedValue(new AuthError("UNAUTHORIZED"));
+    await expect(runPoll(h.env, h.deps)).resolves.toEqual({ ok: false, awaitingCode: true });
     expect(h.mint).not.toHaveBeenCalled();
   });
 

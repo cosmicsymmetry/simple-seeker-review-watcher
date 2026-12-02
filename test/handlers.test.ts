@@ -70,6 +70,38 @@ describe("fetch handler", () => {
     await expect(response.json()).resolves.toEqual({ ok: false });
   });
 
+  it("hides POST /telegram when TELEGRAM_WEBHOOK_SECRET is unset", async () => {
+    const response = await worker.fetch(
+      new Request("https://example.test/telegram", { method: "POST", body: "{}" }),
+      statusEnv(),
+    );
+    expect(response.status).toBe(404);
+  });
+
+  it("rejects a Telegram update without the webhook secret header", async () => {
+    const response = await worker.fetch(
+      new Request("https://example.test/telegram", {
+        method: "POST",
+        headers: { "x-telegram-bot-api-secret-token": "wrong" },
+        body: "{}",
+      }),
+      { ...statusEnv(), TELEGRAM_WEBHOOK_SECRET: "right" },
+    );
+    expect(response.status).toBe(401);
+  });
+
+  it("acknowledges an authenticated update it ignores", async () => {
+    const response = await worker.fetch(
+      new Request("https://example.test/telegram", {
+        method: "POST",
+        headers: { "x-telegram-bot-api-secret-token": "right" },
+        body: JSON.stringify({ message: { chat: { id: 1 }, text: "/login" } }),
+      }),
+      { ...statusEnv(), TELEGRAM_WEBHOOK_SECRET: "right", TELEGRAM_CHAT_ID: "295" },
+    );
+    expect(response.status).toBe(200);
+  });
+
   it("returns 404 for every other route", async () => {
     const response = await worker.fetch(new Request("https://example.test/nope"), statusEnv());
     expect(response.status).toBe(404);

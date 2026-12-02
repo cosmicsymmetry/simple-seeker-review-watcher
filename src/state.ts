@@ -1,8 +1,9 @@
-import type { ReviewState, StateRecord } from "./types";
+import type { ReviewState, SignInChallenge, StateRecord } from "./types";
 
 const STATE_KEY = "state";
 const JWT_KEY = "jwt";
 const AUTH_BROKEN_KEY = "auth_broken";
+const CHALLENGE_KEY = "signin_challenge";
 
 interface StateMetadata {
   lastRun?: string;
@@ -49,4 +50,25 @@ export async function loadAuthBroken(kv: KVNamespace): Promise<boolean> {
 
 export async function saveAuthBroken(kv: KVNamespace, broken: boolean): Promise<void> {
   await kv.put(AUTH_BROKEN_KEY, broken ? "true" : "false");
+}
+
+export async function clearJwt(kv: KVNamespace): Promise<void> {
+  await kv.delete(JWT_KEY);
+}
+
+export async function loadChallenge(kv: KVNamespace): Promise<SignInChallenge | null> {
+  try {
+    const value = await kv.get<SignInChallenge>(CHALLENGE_KEY, "json");
+    return value && typeof value.challengeToken === "string" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveChallenge(kv: KVNamespace, challenge: SignInChallenge): Promise<void> {
+  await kv.put(CHALLENGE_KEY, JSON.stringify(challenge));
+}
+
+export async function clearChallenge(kv: KVNamespace): Promise<void> {
+  await kv.delete(CHALLENGE_KEY);
 }

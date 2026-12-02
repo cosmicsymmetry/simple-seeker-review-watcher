@@ -22,6 +22,14 @@ export class PortalError extends Error {
   }
 }
 
+/** The portal rejected the token (HTTP 401 / tRPC UNAUTHORIZED). */
+export class AuthError extends PortalError {
+  constructor(message: string) {
+    super(message);
+    this.name = "AuthError";
+  }
+}
+
 export class DappError extends Error {
   constructor(message: string) {
     super(message);
@@ -44,9 +52,17 @@ export function parseEither<T>(raw: unknown, procedure: string): T {
 
   const root = raw as Record<string, unknown>;
   if (root.error !== undefined && root.error !== null) {
-    const error = root.error as { json?: { message?: string }; message?: string };
+    const error = root.error as {
+      json?: { message?: string };
+      message?: string;
+      data?: { code?: string; httpStatus?: number };
+    };
     const message = error?.json?.message || error?.message || describe(error);
-    throw new PortalError(`${procedure} error: ${String(message).slice(0, 200)}`);
+    const text = `${procedure} error: ${String(message).slice(0, 200)}`;
+    if (error?.data?.code === "UNAUTHORIZED" || error?.data?.httpStatus === 401) {
+      throw new AuthError(text);
+    }
+    throw new PortalError(text);
   }
 
   const result = root.result as { data?: unknown } | undefined;
@@ -71,32 +87,90 @@ async function readJson(response: Response, procedure: string): Promise<unknown>
   }
 }
 
-export function extractJwt(raw: unknown): string {
-  const payload = parseEither<{ jwt?: unknown }>(raw, "signIn");
+export function extractJwt(raw: unknown, procedure = "signIn"): string {
+  const payload = parseEither<{ jwt?: unknown }>(raw, procedure);
   if (typeof payload.jwt !== "string" || payload.jwt.length === 0) {
-    throw new PortalError(`signIn succeeded but carried no jwt: ${describe(payload)}`);
+    throw new PortalError(`${procedure} succeeded but carried no jwt: ${describe(payload)}`);
   }
   return payload.jwt;
 }
 
-export async function mintJwt(
-  email: string | undefined,
-  password: string | undefined,
-  fetchFn: Fetch = fetch,
-): Promise<string> {
-  if (!email || !password) {
-    throw new PortalError("email and password are both required to mint a JWT");
+/**
+ * Since 2026-11 the portal answers a correct password with either a JWT or, far
+ * more often, `{codeRequired, challengeToken}` after emailing a 6-digit code.
+ * Every call can send an email, so callers must not retry this in a loop.
+ */
+export type SignInResult =
+  | { kind: "jwt"; jwt: string }
+  | { kind: "code"; challengeToken: string };
+
+export function parseSignIn(raw: unknown): SignInResult {
+  const payload = parseEither<{ codeRequired?: unknown; challengeToken?: unknown }>(raw, "signIn");
+  if (typeof payload === "object" && payload !== null && "codeRequired" in payload) {
+    if (typeof payload.challengeToken !== "string" || payload.challengeToken.length === 0) {
+      throw new PortalError("signIn asked for a code but carried no challengeToken");
+    }
+    return { kind: "code", challengeToken: payload.challengeToken };
   }
-  const response = await fetchFn(`${TRPC_BASE}/signIn`, {
+  return { kind: "jwt", jwt: extractJwt(raw) };
+}
+
+async function postMutation(
+  procedure: string,
+  body: unknown,
+  fetchFn: Fetch,
+): Promise<unknown> {
+  const response = await fetchFn(`${TRPC_BASE}/${procedure}`, {
     method: "POST",
     headers: {
       accept: "application/json",
       "content-type": "application/json",
       "user-agent": USER_AGENT,
     },
-    body: JSON.stringify({ email, password }),
+    body: JSON.stringify(body),
   });
-  return extractJwt(await readJson(response, "signIn"));
+  return readJson(response, procedure);
+}
+
+export async function startSignIn(
+  email: string | undefined,
+  password: string | undefined,
+  fetchFn: Fetch = fetch,
+): Promise<SignInResult> {
+  if (!email || !password) {
+    throw new PortalError("email and password are both required to sign in");
+  }
+  return parseSignIn(await postMutation("signIn", { email, password }, fetchFn));
+}
+
+export async function verifySignInCode(
+  challengeToken: string,
+  code: string,
+  fetchFn: Fetch = fetch,
+): Promise<string> {
+  return extractJwt(
+    await postMutation("verifySignInCode", { challengeToken, code }, fetchFn),
+    "verifySignInCode",
+  );
+}
+
+/** The JWT's `exp` in epoch milliseconds, or null when it cannot be read. */
+export function jwtExpiry(jwt: string): number | null {
+  const part = jwt.split(".")[1];
+  if (!part) return null;
+  try {
+    const base64 = part.replace(/-/g, "+").replace(/_/g, "/");
+    const claims = JSON.parse(atob(base64 + "=".repeat((4 - (base64.length % 4)) % 4)));
+    return typeof claims.exp === "number" ? claims.exp * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
+/** False only when the token is known to expire within `marginMs`. */
+export function jwtUsable(jwt: string, now: Date, marginMs = 60_000): boolean {
+  const expiry = jwtExpiry(jwt);
+  return expiry === null || expiry - marginMs > now.getTime();
 }
 
 export function normalizeDapps(raw: unknown): NormalizedDapp[] {

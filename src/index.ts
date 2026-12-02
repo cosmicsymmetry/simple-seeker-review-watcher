@@ -1,18 +1,26 @@
 import { deriveChanges, formatAlert } from "./diff";
-import { DappError, mintJwt, pollPortal } from "./portal";
+import { AuthError, DappError, jwtUsable, pollPortal, startSignIn, type SignInResult } from "./portal";
+import { handleTelegramUpdate } from "./bot";
+import { CODE_NEEDED_TITLE, codeNeededBody, errorDescription, log } from "./util";
+
+export { log, errorDescription };
 import {
+  clearJwt,
   loadAuthBroken,
+  loadChallenge,
   loadJwt,
   loadState,
   saveAuthBroken,
+  saveChallenge,
   saveJwt,
   saveState,
 } from "./state";
 import { sendTelegram, TelegramError } from "./telegram";
-import type { Env, PollResult, ReviewState, StateRecord } from "./types";
+import type { Env, PollResult, ReviewState, SignInChallenge, StateRecord } from "./types";
 
 export interface RunOutcome {
   ok: boolean;
+  awaitingCode?: boolean;
   seeded?: boolean;
   eventCount?: number;
 }
@@ -24,7 +32,10 @@ export interface RunDependencies {
   saveAuthBroken: (kv: KVNamespace, broken: boolean) => Promise<void>;
   loadJwt: (kv: KVNamespace) => Promise<string | null>;
   saveJwt: (kv: KVNamespace, jwt: string) => Promise<void>;
-  mintJwt: (email: string | undefined, password: string | undefined) => Promise<string>;
+  clearJwt: (kv: KVNamespace) => Promise<void>;
+  loadChallenge: (kv: KVNamespace) => Promise<SignInChallenge | null>;
+  saveChallenge: (kv: KVNamespace, challenge: SignInChallenge) => Promise<void>;
+  startSignIn: (email: string | undefined, password: string | undefined) => Promise<SignInResult>;
   pollPortal: (env: Pick<Env, "DAPP_ID">, jwt: string) => Promise<PollResult>;
   notify: (
     token: string | undefined,
@@ -42,22 +53,16 @@ const defaultDependencies: RunDependencies = {
   saveAuthBroken,
   loadJwt,
   saveJwt,
-  mintJwt,
+  clearJwt,
+  loadChallenge,
+  saveChallenge,
+  startSignIn,
   pollPortal,
   notify: sendTelegram,
   now: () => new Date(),
 };
 
-function log(message: string, now: () => Date = () => new Date()): void {
-  console.log(`${now().toISOString()} ${message}`);
-}
-
-function errorDescription(error: unknown): string {
-  if (error instanceof Error) return `${error.name}: ${error.message}`.slice(0, 500);
-  return String(error).slice(0, 500);
-}
-
-async function notifySafely(
+export async function notifySafely(
   env: Env,
   title: string,
   body: string,
@@ -95,7 +100,7 @@ async function markPollFailure(
 ): Promise<RunOutcome> {
   if (!authBroken) {
     const hint = haveCredentials
-      ? "Auto re-login failed. Check PORTAL_EMAIL and PORTAL_PASSWORD, or the portal may be down or rate-limited."
+      ? "Sign-in or polling failed. Check PORTAL_EMAIL and PORTAL_PASSWORD, or the portal may be down or rate-limited. Send /login to retry the sign-in."
       : "Set PORTAL_EMAIL and PORTAL_PASSWORD so the token can refresh, or provide a fresh PORTAL_JWT.";
     await notifySafely(
       env,
@@ -109,6 +114,51 @@ async function markPollFailure(
   return { ok: false };
 }
 
+/**
+ * Returns a usable JWT, or the outcome to end the run with. Signs in at most
+ * once per pending challenge: every signIn can email a code, so while one is
+ * waiting for its code the cron never asks again (/login in Telegram does).
+ */
+async function obtainJwt(
+  env: Env,
+  authBroken: boolean,
+  deps: RunDependencies,
+): Promise<string | RunOutcome> {
+  const haveCredentials = Boolean(env.PORTAL_EMAIL && env.PORTAL_PASSWORD);
+  if (!haveCredentials) {
+    const error = new AuthError("no usable portal token and no credentials to sign in");
+    return markPollFailure(env, authBroken, error, false, deps);
+  }
+
+  const pending = await deps.loadChallenge(env.REVIEW_WATCH);
+  if (pending) {
+    log(`waiting for the sign-in code requested at ${pending.requestedAt}`, deps.now);
+    return { ok: false, awaitingCode: true };
+  }
+
+  let result: SignInResult;
+  try {
+    log("no usable token; signing in", deps.now);
+    result = await deps.startSignIn(env.PORTAL_EMAIL, env.PORTAL_PASSWORD);
+  } catch (error) {
+    return markPollFailure(env, authBroken, error, true, deps);
+  }
+
+  if (result.kind === "jwt") {
+    await deps.saveJwt(env.REVIEW_WATCH, result.jwt);
+    return result.jwt;
+  }
+
+  await deps.saveChallenge(env.REVIEW_WATCH, {
+    challengeToken: result.challengeToken,
+    requestedAt: deps.now().toISOString(),
+  });
+  await deps.saveAuthBroken(env.REVIEW_WATCH, true);
+  await notifySafely(env, CODE_NEEDED_TITLE, codeNeededBody(env.PORTAL_EMAIL), deps);
+  log("portal emailed a sign-in code; waiting for it in Telegram", deps.now);
+  return { ok: false, awaitingCode: true };
+}
+
 export async function runPoll(
   env: Env,
   overrides: Partial<RunDependencies> = {},
@@ -119,17 +169,19 @@ export async function runPoll(
     deps.loadAuthBroken(env.REVIEW_WATCH),
   ]);
   const haveCredentials = Boolean(env.PORTAL_EMAIL && env.PORTAL_PASSWORD);
+  const now = deps.now();
 
   let jwt: string;
   try {
     const cached = await deps.loadJwt(env.REVIEW_WATCH);
-    if (cached) {
+    if (cached && jwtUsable(cached, now)) {
       jwt = cached;
-    } else if (env.PORTAL_JWT) {
+    } else if (env.PORTAL_JWT && jwtUsable(env.PORTAL_JWT, now)) {
       jwt = env.PORTAL_JWT;
     } else {
-      jwt = await deps.mintJwt(env.PORTAL_EMAIL, env.PORTAL_PASSWORD);
-      await deps.saveJwt(env.REVIEW_WATCH, jwt);
+      const obtained = await obtainJwt(env, authBroken, deps);
+      if (typeof obtained !== "string") return obtained;
+      jwt = obtained;
     }
   } catch (error) {
     return markPollFailure(env, authBroken, error, haveCredentials, deps);
@@ -139,17 +191,18 @@ export async function runPoll(
   try {
     result = await deps.pollPortal(env, jwt);
   } catch (firstError) {
-    if (firstError instanceof DappError || !haveCredentials) {
+    // Only a rejected token earns a new sign-in: each one can email a code, so
+    // outages and rate limits just fail this run and the next cron tries again.
+    if (!(firstError instanceof AuthError) || !haveCredentials) {
       return markPollFailure(env, authBroken, firstError, haveCredentials, deps);
     }
 
-    // Exactly one fresh login and one retry. A Left can mean rate limiting, so
-    // never loop on it or diagnose it as a bad password from this response alone.
+    log(`portal rejected the token (${errorDescription(firstError)}); signing in again`, deps.now);
+    await deps.clearJwt(env.REVIEW_WATCH);
+    const obtained = await obtainJwt(env, authBroken, deps);
+    if (typeof obtained !== "string") return obtained;
     try {
-      log(`poll failed (${errorDescription(firstError)}); attempting re-login`, deps.now);
-      jwt = await deps.mintJwt(env.PORTAL_EMAIL, env.PORTAL_PASSWORD);
-      await deps.saveJwt(env.REVIEW_WATCH, jwt);
-      result = await deps.pollPortal(env, jwt);
+      result = await deps.pollPortal(env, obtained);
       log("re-login succeeded; token refreshed", deps.now);
     } catch (retryError) {
       return markPollFailure(env, authBroken, retryError, haveCredentials, deps);
@@ -219,9 +272,36 @@ export default {
     ctx.waitUntil(runScheduled(env));
   },
 
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/") return statusResponse(env);
+
+    if (request.method === "POST" && url.pathname === "/telegram") {
+      if (!env.TELEGRAM_WEBHOOK_SECRET) return new Response("Not found\n", { status: 404 });
+      if (request.headers.get("x-telegram-bot-api-secret-token") !== env.TELEGRAM_WEBHOOK_SECRET) {
+        return new Response("Unauthorized\n", { status: 401 });
+      }
+      let update: unknown;
+      try {
+        update = await request.json();
+      } catch {
+        return new Response("ok\n");
+      }
+      try {
+        await handleTelegramUpdate(
+          env,
+          update,
+          (work) => {
+            if (ctx) ctx.waitUntil(work);
+          },
+          { runPoll: (target) => runPoll(target) },
+        );
+      } catch (error) {
+        log(`telegram update caught: ${errorDescription(error)}`);
+      }
+      // Always 200: a non-2xx makes Telegram redeliver the same update.
+      return new Response("ok\n");
+    }
 
     if (request.method === "POST" && url.pathname === "/run") {
       if (!env.TRIGGER_TOKEN) return new Response("Not found\n", { status: 404 });

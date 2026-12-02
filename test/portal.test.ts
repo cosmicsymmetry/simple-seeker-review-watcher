@@ -2,7 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import {
   extractJwt,
   listDapps,
-  mintJwt,
+  AuthError,
+  jwtExpiry,
+  jwtUsable,
+  parseSignIn,
+  startSignIn,
+  verifySignInCode,
   normalizeDapps,
   parseEither,
   pollPortal,
@@ -39,7 +44,10 @@ describe("Either parsing", () => {
 describe("portal requests", () => {
   it("posts credentials without exposing them elsewhere", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(Response.json(right({ jwt: "fresh" })));
-    await expect(mintJwt("publisher@example.com", "secret", fetchMock)).resolves.toBe("fresh");
+    await expect(startSignIn("publisher@example.com", "secret", fetchMock)).resolves.toEqual({
+      kind: "jwt",
+      jwt: "fresh",
+    });
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe("https://publish.solanamobile.com/api/trpc/signIn");
     expect(init?.body).toBe('{"email":"publisher@example.com","password":"secret"}');
@@ -117,5 +125,66 @@ describe("dApp normalization and selection", () => {
   it("rejects Left and malformed envelopes", () => {
     expect(() => normalizeDapps({ result: { data: { _tag: "Left" } } })).toThrow(PortalError);
     expect(() => normalizeDapps({ nope: true })).toThrow(PortalError);
+  });
+});
+
+describe("sign-in code flow", () => {
+  it("recognizes a code challenge", () => {
+    expect(parseSignIn(right({ codeRequired: true, challengeToken: "ch" }))).toEqual({
+      kind: "code",
+      challengeToken: "ch",
+    });
+  });
+
+  it("rejects a code challenge with no token", () => {
+    expect(() => parseSignIn(right({ codeRequired: true }))).toThrow(/challengeToken/);
+  });
+
+  it("posts the challenge and code to verifySignInCode", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(Response.json(right({ jwt: "j" })));
+    await expect(verifySignInCode("ch", "123456", fetchMock)).resolves.toBe("j");
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("https://publish.solanamobile.com/api/trpc/verifySignInCode");
+    expect(init?.body).toBe('{"challengeToken":"ch","code":"123456"}');
+  });
+
+  it("surfaces a rejected code as an error", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(
+        Response.json({ result: { data: { _tag: "Left", left: { message: "Incorrect code." } } } }),
+      );
+    await expect(verifySignInCode("ch", "000000", fetchMock)).rejects.toThrow(/Incorrect code/);
+  });
+
+  it("classifies the portal's 401 as an AuthError", () => {
+    const raw = {
+      error: {
+        message: "You must be logged in to perform this action",
+        code: -32001,
+        data: { code: "UNAUTHORIZED", httpStatus: 401 },
+      },
+    };
+    expect(() => parseEither(raw, "getDappRatingsReviews")).toThrow(AuthError);
+  });
+});
+
+describe("JWT expiry", () => {
+  const token = (claims: object) =>
+    `x.${btoa(JSON.stringify(claims)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")}.y`;
+
+  it("reads exp in milliseconds", () => {
+    expect(jwtExpiry(token({ exp: 1_700_000_000 }))).toBe(1_700_000_000_000);
+  });
+
+  it("treats an unreadable token as usable", () => {
+    expect(jwtExpiry("opaque")).toBeNull();
+    expect(jwtUsable("opaque", new Date())).toBe(true);
+  });
+
+  it("rejects a token inside the safety margin", () => {
+    const now = new Date("2026-12-02T00:00:00Z");
+    expect(jwtUsable(token({ exp: now.getTime() / 1000 + 30 }), now)).toBe(false);
+    expect(jwtUsable(token({ exp: now.getTime() / 1000 + 3600 }), now)).toBe(true);
   });
 });

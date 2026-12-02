@@ -50,7 +50,9 @@ Worker to my own Cloudflare account:
    Then wait for me to confirm. If I do not have a Telegram bot token or chat id
    yet, walk me through the "Create a Telegram bot" section of README.md first.
 5. Run `npx wrangler deploy`. Report the workers.dev URL and confirm the cron
-   trigger was registered.
+   trigger was registered. Then print the TELEGRAM_WEBHOOK_SECRET and setWebhook
+   commands from the "Sign-in codes" section of README.md, with my workers.dev
+   URL filled in, and let me run them myself.
 6. Verify. Curl the workers.dev URL; it should return plain text that includes
    the line "last run: never". Then run `npx wrangler tail` and wait for the
    next 20-minute tick.
@@ -107,7 +109,7 @@ npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put TELEGRAM_CHAT_ID
 ```
 
-Email plus password is the recommended portal setup because the Worker can mint and refresh its own JWT. As a manual bootstrap alternative, you can set a portal JWT:
+Email plus password is the recommended portal setup because the Worker can sign in again by itself when its JWT expires. The portal usually answers a sign-in with an emailed 6-digit code, so also set up the Telegram reply described in [Sign-in codes](#sign-in-codes). As a manual bootstrap alternative, you can set a portal JWT:
 
 ```bash
 npx wrangler secret put PORTAL_JWT
@@ -122,6 +124,40 @@ npx wrangler deploy
 ```
 
 The output includes a `workers.dev` URL and confirms the cron trigger. Visiting that URL returns public status text. The cron runs every 20 minutes.
+
+## Sign-in codes
+
+Since November 2026 the publisher portal answers a correct email and password with a 6-digit code sent to the account's email address, instead of a JWT. A portal JWT lasts 7 days and there is no refresh call, so expect to enter a code about once a week.
+
+When the Worker has no usable JWT, it signs in once, saves the pending sign-in in KV (`signin_challenge`), and sends a Telegram message asking for the code. It then waits: while a code is pending, scheduled runs do not sign in again, so a slow reply never turns into a stream of code emails. Reply to your bot with the 6 digits. The Worker verifies the code, stores the new JWT, polls at once, and sends the portal-recovery alert.
+
+The bot also understands two commands:
+
+- `/login` emails a new code, for example when the old one expired. It refuses a second request within a minute.
+- `/status` shows the token's expiry, whether a code is pending, and the last successful poll, without contacting the portal.
+
+Only messages from `TELEGRAM_CHAT_ID` are acted on. Everything else is ignored.
+
+To receive your replies, the Worker needs a Telegram webhook. Create a random secret, save it on the Worker, and deploy:
+
+```bash
+openssl rand -hex 32
+npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
+npx wrangler deploy
+```
+
+Then point the bot at the Worker. `read -rs` keeps the token and secret out of your shell history:
+
+```bash
+read -rs BOT_TOKEN        # paste the bot token, press Enter
+read -rs WEBHOOK_SECRET   # paste the same secret you gave wrangler, press Enter
+curl -s "https://api.telegram.org/bot$BOT_TOKEN/setWebhook" \
+  --data-urlencode "url=https://simple-seeker-review-watcher.YOUR_SUBDOMAIN.workers.dev/telegram" \
+  --data-urlencode "secret_token=$WEBHOOK_SECRET" \
+  --data-urlencode 'allowed_updates=["message"]'
+```
+
+Telegram should answer `"Webhook was set"`. When `TELEGRAM_WEBHOOK_SECRET` is unset, `POST /telegram` returns 404. A request without the matching `X-Telegram-Bot-Api-Secret-Token` header returns 401. A bot with a webhook can no longer be read with `getUpdates`, so use a bot dedicated to this Worker.
 
 ## Find your DAPP_ID
 
@@ -209,7 +245,7 @@ Edit the cron expression in `wrangler.jsonc`, then redeploy:
 npx wrangler deploy
 ```
 
-The publisher portal rate limit is roughly 30 requests per 10 minutes. Each ordinary run uses four portal requests when auto-discovery is active, or three when `DAPP_ID` is configured, plus at most one Telegram request. This stays within six subrequests in an ordinary run. The retry path makes exactly one extra sign-in and one poll attempt when portal access fails. Do not shorten the interval aggressively. If the cadence ever becomes much shorter, replace KV with a Durable Object to avoid races from KV's eventual consistency.
+The publisher portal rate limit is roughly 30 requests per 10 minutes. Each ordinary run uses four portal requests when auto-discovery is active, or three when `DAPP_ID` is configured, plus at most one Telegram request. This stays within six subrequests in an ordinary run. When the portal rejects the JWT, the Worker makes at most one sign-in and one retry poll. Other failures, such as an outage or rate limiting, fail the run without signing in. Do not shorten the interval aggressively. If the cadence ever becomes much shorter, replace KV with a Durable Object to avoid races from KV's eventual consistency.
 
 ## What it detects
 
@@ -223,13 +259,21 @@ Each run fetches the newest three pages, up to 30 reviews, sorted newest first. 
 
 Alerts contain at most 10 event lines, followed by the number omitted. State keeps older seen review ids so a review moving out of and later back into the window is not reported as new.
 
-If a poll fails, the Worker uses email and password to mint one fresh JWT and retries once. It never loops on sign-in because the portal returns the same HTTP 200 `Left` envelope for bad credentials and rate limiting. After an unrecoverable failure, it sends one portal-unreachable alert and writes an independent `auth_broken` latch, even if the initial state has not been seeded yet. Repeated failures stay quiet. The next success clears the latch and sends one recovery alert. If that recovery is the first successful run, the review snapshot is still seeded without a review-change alert.
+Before polling, the Worker reads the JWT's expiry and does not use an expired token. If the portal rejects the token anyway (HTTP 401), the Worker signs in once and retries once; if the portal asks for a code, it waits for your reply as described in [Sign-in codes](#sign-in-codes). Any other poll failure fails that run without signing in, because every sign-in can email a code. It never loops on sign-in, also because the portal returns the same HTTP 200 `Left` envelope for bad credentials and rate limiting. After an unrecoverable failure, it sends one portal-unreachable alert and writes an independent `auth_broken` latch, even if the initial state has not been seeded yet. Repeated failures stay quiet. The next success clears the latch and sends one recovery alert. If that recovery is the first successful run, the review snapshot is still seeded without a review-change alert.
 
 ## Troubleshooting
 
 ### signIn returned Left
 
 A `Left` response does not prove the password is wrong. The portal also uses it for rate limiting. Confirm `PORTAL_EMAIL` and `PORTAL_PASSWORD`, then wait at least 10 minutes before trying again. Watch `npx wrangler tail` for the procedure and error category. The Worker makes only one fresh login attempt per recovery cycle, so it will not create a login storm.
+
+### I keep getting sign-in code emails
+
+Each email is one sign-in. The Worker signs in at most once per pending code, so a steady stream usually means an older deployment without code support is still running, or several deployments share one portal account. Run `npx wrangler deployments list` for every copy, and check that the deployed code includes `src/bot.ts`.
+
+### Replying with the code does nothing
+
+Check the webhook with `curl -s "https://api.telegram.org/bot$BOT_TOKEN/getWebhookInfo"`. The `url` must end in `/telegram`, and `last_error_message` shows a 401 when the Worker's `TELEGRAM_WEBHOOK_SECRET` differs from the `secret_token` given to `setWebhook`. Replies from any chat other than `TELEGRAM_CHAT_ID` are ignored by design. If the bot answers "Code not accepted" and says the code expired, send `/login` for a new one.
 
 ### No dApps found
 
@@ -278,11 +322,11 @@ The cron expression runs 3 times per hour:
 72 / 100,000 free requests/day = 0.072% of the daily request allowance
 ```
 
-An ordinary auto-discovered poll uses `listDapps` plus three review pages and, only when needed, one Telegram call. That is no more than five external subrequests. KV stores three small values named `state`, `jwt`, and `auth_broken`. This workload is comfortably inside the Workers and KV free tiers. Cloudflare can change its limits, so check its current pricing page if you substantially change the schedule.
+An ordinary auto-discovered poll uses `listDapps` plus three review pages and, only when needed, one Telegram call. That is no more than five external subrequests. KV stores up to four small values named `state`, `jwt`, `auth_broken`, and `signin_challenge`. This workload is comfortably inside the Workers and KV free tiers. Cloudflare can change its limits, so check its current pricing page if you substantially change the schedule.
 
 ## Trust model
 
-This is not a hosted service. There are no project accounts, telemetry, analytics, third-party scripts, or operator-controlled servers. The code runs in your Cloudflare account. Your portal password, Telegram bot token, optional portal JWT, and trigger token live in Cloudflare's secret store. Review state, the cached bearer token, and the portal-outage latch live in your KV namespace. The public status route exposes only information already public in the dApp Store and never echoes configuration or tokens.
+This is not a hosted service. There are no project accounts, telemetry, analytics, third-party scripts, or operator-controlled servers. The code runs in your Cloudflare account. Your portal password, Telegram bot token, Telegram webhook secret, optional portal JWT, and trigger token live in Cloudflare's secret store. Review state, the cached bearer token, the portal-outage latch, and any pending sign-in challenge live in your KV namespace. Sign-in codes travel from your Telegram chat to the Worker over the webhook and are not stored. The public status route exposes only information already public in the dApp Store and never echoes configuration or tokens.
 
 Use this only with your own publisher account. Review the source and Cloudflare's secret-storage terms before deploying credentials.
 
